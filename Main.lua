@@ -1,8 +1,8 @@
-
 local FLIP_BOARD = false
 local Players = game:GetService("Players")
 local player = Players.LocalPlayer
 local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
 if type(_G.ChessBestStop) == "function" then pcall(_G.ChessBestStop) end
 local sessionAlive = true
 local ROCHESS_SESSION = tostring(tick()) .. ":" .. tostring(math.random(1, 1000000000))
@@ -27,6 +27,22 @@ local SECOND_MOVE_ENABLED = true
 local MAX_STOCKFISH = false
 local SHOW_OUT_OF_TURN = false
 local AUTO_MOVE = false
+
+-- Added features
+local ENABLE_EVAL_BAR = true
+local ENABLE_RECAPTURE_PREMOVE = true
+local BLUNDER_THRESHOLD_CP = 150 -- hide Alt moves worse than best move by > 1.50 pawns
+local EVAL_IS_WHITE_PERSPECTIVE = false -- set true if your API gives eval from White's POV instead of side-to-move POV
+local MAX_ALT_ARROWS = 3
+local DEBUG_RAW_ONCE = true
+local rawApiPrinted = false
+local currentEvalCp, currentEvalMate = nil, nil
+local currentAltMoves = {}
+local altArrowDrawings = {}
+local altKeyWasDown = false
+local evalBg, evalWhiteFill, evalText = nil, nil, nil
+local hideAltArrows, hideEvalBar, updateEvalBar, refreshAltArrows, stepOverlayVisuals
+
 local AUTO_START_FILE = "rochess_auto_start.json"
 local AUTO_START_AUTO_MOVE = false
 pcall(function()
@@ -67,14 +83,12 @@ local openingLines = {
     ["French Defense"] = {"e2e4", "e7e6", "d2d4", "d7d5"},
     ["Caro-Kann Defense"] = {"e2e4", "c7c6", "d2d4", "d7d5"},
     ["Alien Gambit"] = {"e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7", "g1f3"},
-    ["Queen's Gambit"] = {"ad2d4", "d7d5", "c2c4"},
+    ["Queen's Gambit"] = {"d2d4", "d7d5", "c2c4"},
     ["King's Indian Defense"] = {"d2d4", "g8f6", "c2c4", "g7g6"},
     ["English Opening"] = {"c2c4", "e7e5", "b1c3", "g8f6"},
 }
 local PLAY_AS = "White" -- "White" or "Black"
 local playAsUiReady = false
--- Auto-detect is the startup behavior; the UI intentionally exposes only
--- White and Black. Changing the combo switches to a manual override.
 local AUTO_DETECT_COLOR = true
 local colorManualOverride = false
 local colorCandidate, colorCandidateCount
@@ -138,7 +152,7 @@ local function showAutoMoveSplash(enabled)
         startupSplashMenuHint.Center = false
         startupSplashMenuHint.Visible = true
         startupSplashShiftHint = Drawing.new("Text")
-        startupSplashShiftHint.Text = "RIGHT SHIFT = MENU"
+        startupSplashShiftHint.Text = "RIGHT SHIFT = MENU | ALT = MOVES"
         startupSplashShiftHint.Position = Vector2.new(x, 218)
         startupSplashShiftHint.Size = 19
         startupSplashShiftHint.Color = Color3.fromRGB(235, 235, 235)
@@ -146,26 +160,11 @@ local function showAutoMoveSplash(enabled)
         startupSplashShiftHint.Center = false
         startupSplashShiftHint.Visible = true
         task.delay(6, function()
-            if startupSplash then
-                pcall(function() startupSplash:Remove() end)
-                startupSplash = nil
-            end
-            if startupSplashSubtitle then
-                pcall(function() startupSplashSubtitle:Remove() end)
-                startupSplashSubtitle = nil
-            end
-            if startupSplashDelayStatus then
-                pcall(function() startupSplashDelayStatus:Remove() end)
-                startupSplashDelayStatus = nil
-            end
-            if startupSplashMenuHint then
-                pcall(function() startupSplashMenuHint:Remove() end)
-                startupSplashMenuHint = nil
-            end
-            if startupSplashShiftHint then
-                pcall(function() startupSplashShiftHint:Remove() end)
-                startupSplashShiftHint = nil
-            end
+            if startupSplash then pcall(function() startupSplash:Remove() end); startupSplash = nil end
+            if startupSplashSubtitle then pcall(function() startupSplashSubtitle:Remove() end); startupSplashSubtitle = nil end
+            if startupSplashDelayStatus then pcall(function() startupSplashDelayStatus:Remove() end); startupSplashDelayStatus = nil end
+            if startupSplashMenuHint then pcall(function() startupSplashMenuHint:Remove() end); startupSplashMenuHint = nil end
+            if startupSplashShiftHint then pcall(function() startupSplashShiftHint:Remove() end); startupSplashShiftHint = nil end
         end)
     end)
 end
@@ -274,8 +273,6 @@ local function clickNewGameButton()
         end
         if not target then return false end
         local pos = target.AbsolutePosition
-        -- Matcha reports zero-sized text labels for this UI.  Use a lower
-        -- point inside the button and the same hit-test nudge as chess moves.
         local x, y = math.floor(pos.X + 18), math.floor(pos.Y + 25)
         mousemoveabs(x + 2, y + 1)
         task.wait(0.01)
@@ -314,6 +311,7 @@ local function autoQueueStep(gameOver)
         print("[Chess Queue] Searching: " .. queueState.mode .. " " .. queueState.time)
     end
 end
+
 local applyPlayAs
 local newGameRequested = false
 local promotionNames = {q="Queen", r="Rook", b="Bishop", n="Knight"}
@@ -333,8 +331,6 @@ local calibrationSaved = false
 local calibrationOffsetX = 0
 local calibrationOffsetY = 0
 local calibrationSquareScale = 1
--- Calibration is an explicit UI action.  It must not block the normal
--- detector on startup; saved offsets are still used when present.
 local calibrationActive = false
 local calibrationConfirm = false
 local calibrationPoints = {}
@@ -345,9 +341,6 @@ pcall(function()
         local saved = HttpService:JSONDecode(readfile(CALIBRATION_FILE))
         calibrationOffsetX = tonumber(saved.offsetX) or 0
         calibrationOffsetY = tonumber(saved.offsetY) or 0
-        -- Older calibration files should not force calibration mode on every
-        -- execution.  Use their offsets, but only enter calibration after the
-        -- user presses Start visual calibration.
         calibrationActive = false
         calibrationSquareScale = tonumber(saved.squareScale) or 1
     end
@@ -362,6 +355,7 @@ local function removeArrow()
         if arrow.OutlineTo then arrow.OutlineTo:Remove() end
     end
     arrows = {}
+    if hideAltArrows then hideAltArrows() end
 end
 
 local function showPrimaryTileOutlines(fromSquare, toSquare)
@@ -468,8 +462,6 @@ local function saveCalibration(signature)
             squareScale=calibrationSquareScale,
         }))
     end)
-    pcall(function()
-    end)
 end
 
 local function clearCalibrationDrawings()
@@ -559,15 +551,10 @@ local function setupInterfaceChoice()
     end
     local ok, jdui = pcall(function()
         local source = httpget("https://raw.githubusercontent.com/jdev-studio/jdui/refs/heads/main/JDUI")
-        -- Keep long tab titles instead of JDUI truncating them with "..".
         source = source:gsub('return Q%(g, 1, s%) %.%. "%.%.";', 'return g;')
         source = source:gsub('return n<4 and s:sub%(1,n%) or s:sub%(1,n%-3%)%.%."%.%.%."', 'return s')
-        -- Matcha can stall when JDUI pre-scans every keyboard code on textbox focus.
-        -- Text capture still receives newly pressed keys without this pre-scan.
         source = source:gsub('for k=8,254 do capture%.keys%[k%]=iskeypressed%(k%) end', '')
         source = source:gsub('for k=8,254 do cap%.keys%[k%]=iskeypressed%(k%) end', '')
-        -- JDUI's stock sidebar always renders a player avatar. Remove only that
-        -- profile block and frame rules; the rest of the library remains unchanged.
         source = source:gsub("if not avatar%(%s*26%.5%s*,%s*26%.5%s*,%s*32%s*%) then.-end", "if false then end")
         source = source:gsub('box%("brandBadge".-\n', "")
         source = source:gsub('box%("sidebarRule".-\n', "")
@@ -576,13 +563,10 @@ local function setupInterfaceChoice()
         source = source:gsub('label%("playerInitial".-\n', "")
         source = source:gsub('label%("playerName".-\n', "")
         source = source:gsub('label%("playerUsername".-\n', "")
-        -- Keep the single RoChess page but remove JDUI's navigation rail.
         source = source:gsub('   box%("sidebar".-label%("keyhint".-\n', "")
         source = source:gsub('contentLeft=99', 'contentLeft=20')
         source = source:gsub('contentLeft=20%+108%*sidebarOpen', 'contentLeft=20')
-        -- Skip JDUI's animated loading/title sequence.
         source = source:gsub('local introStart,introDone,introChimed,introSound=nil,false,false,nil', 'local introStart,introDone,introChimed,introSound=nil,true,true,nil')
-        -- Prevent the hidden sidebar from expanding when the mouse crosses it.
         source = source:gsub('local expand=sidebarOver or %(sidebarOpen>%.01 and now%-sidebarLeaveTime<%.12%)', 'local expand=false')
         source = source:gsub('smallButton%("close".-requestClose%)', "")
         source = source:gsub('for i=1,math%.min%(%s*5,%s*#app%.Tabs%-tabOffset%) do.-   if #app%.Tabs>5 then', 'if #app.Tabs>5 then')
@@ -642,6 +626,10 @@ local function setupInterfaceChoice()
     game:AddToggle({Title="Premove", Default=SHOW_OUT_OF_TURN, Callback=function(value)
         SHOW_OUT_OF_TURN = value
         analysisRefreshRequested = true
+    end})
+    game:AddToggle({Title="Eval bar", Default=ENABLE_EVAL_BAR, Callback=function(value)
+        ENABLE_EVAL_BAR = value == true
+        if updateEvalBar then updateEvalBar() end
     end})
     game:AddToggle({Title="Auto-start auto-move", Default=AUTO_START_AUTO_MOVE, Callback=function(value)
         AUTO_START_AUTO_MOVE = value == true
@@ -717,7 +705,6 @@ local function setupInterfaceChoice()
     pcall(function() jdui:SetTitle("RoChess") end)
     pcall(function() jdui:SetSubtitle("") end)
     pcall(function() jdui:SetEffects(false) end)
-    -- Start hidden; Right Shift remains the menu toggle key.
     pcall(function() jdui:SetOpen(false) end)
     main:Select()
     return true
@@ -744,7 +731,7 @@ do
             return add(ui.objects,"Text",{Text=value,Position=Vector2.new(x,y),Size=size or 14,Color=color or WHITE,Outline=true,Visible=true,ZIndex=200})
         end
         local function button(id,label,x,y,w,h)
-            local box=add(ui.objects,"Square",{Position=Vector2.new(x,y),Size=Vector2.new(w,h),Color=CARD,Filled=true,Rounding=8,Visible=true,ZIndex=199})
+            add(ui.objects,"Square",{Position=Vector2.new(x,y),Size=Vector2.new(w,h),Color=CARD,Filled=true,Rounding=8,Visible=true,ZIndex=199})
             text(label,x+14,y+8,13,WHITE)
             ui.controls[#ui.controls+1]={id=id,x=x,y=y,w=w,h=h}
         end
@@ -846,8 +833,6 @@ if not useCustomUI and UI and UI.AddTab then
     UI.AddTab("RoChess AI", function(tab)
         local settings = tab:Section("Game Settings", "Left")
         settings:Combo("chess_play_as", "Play as", {"White", "Black"}, 0, function(_, text)
-            -- The polling logic below handles changes. Do not treat the
-            -- initial callback as a manual override.
         end)
         settings:Combo("chess_strength", "Strength", {"Low", "Medium", "High"}, 2, function(_, text)
             STRENGTH = string.lower(text)
@@ -868,6 +853,10 @@ if not useCustomUI and UI and UI.AddTab then
             SHOW_OUT_OF_TURN = text == "On"
             analysisRefreshRequested = true
         end)
+        settings:Combo("chess_eval_bar", "Eval bar", {"Off", "On"}, 1, function(_, text)
+            ENABLE_EVAL_BAR = text == "On"
+            if updateEvalBar then updateEvalBar() end
+        end)
         settings:Combo("chess_auto_queue", "Auto Queue after game", {"Off", "On"}, 0, function(_, text)
             queueState.enabled = text == "On"
             queueState.submitted = false
@@ -880,7 +869,7 @@ if not useCustomUI and UI and UI.AddTab then
             queueState.time = text
             queueState.submitted = false
         end)
-        settings:Text("Controls: Right Shift closes menu | F3 stops/starts auto-play")
+        settings:Text("Controls: Right Shift menu | F3 auto-play | Hold Alt multi-moves")
         settings:Combo("chess_opening", "Opening", {"Automatic", "Italian Game", "Sicilian Defense", "French Defense", "Caro-Kann Defense", "Alien Gambit", "Queen's Gambit", "King's Indian Defense", "English Opening"}, 0, function(_, text)
             OPENING_NAME = text
             openingActive = OPENING_NAME ~= "Automatic"
@@ -911,7 +900,7 @@ if not useCustomUI and UI and UI.AddTab then
         end)
         settings:Text("Target Elo overrides the preset strength.")
         settings:Text("Select your color before playing.")
-        settings:Text("Best move: green arrow")
+        settings:Text("Best move: green | Premove: yellow | Hold Alt: more moves")
         settings:Button("Start visual calibration", function()
             beginVisualCalibration()
         end)
@@ -1086,9 +1075,6 @@ local function detectPlayAs()
         return select(1, getBoard(false))
     end)
     if not okBoard then return nil end
-    -- RoChess currently stores the coordinate labels in an unnamed sibling
-    -- Frame under Board; older builds used a named Coords Frame. Search the
-    -- board subtree so both layouts work.
     local rank1, file1 = cachedRank1, cachedFile1
     if not rank1 or not file1 then
         local board = squares and squares.Parent
@@ -1127,8 +1113,6 @@ function applyPlayAs(color)
     if color ~= "White" and color ~= "Black" and color ~= "Any" then return end
     local oldColor = PLAY_AS
     PLAY_AS = color
-    -- S1..S64 retain their chess-square identity even when the visual board
-    -- is rotated for Black. Do not reverse the index here.
     FLIP_BOARD = false
     if oldColor ~= PLAY_AS then
         newGameRequested = true
@@ -1243,8 +1227,6 @@ end
 
 local function clickPromotionChoice(kind, fallbackCenter)
     if not kind then return true end
-    -- RoChess uses image buttons with numeric piece IDs, not text labels.
-    -- These IDs are stable: 2=Knight, 3=Bishop, 4=Rook, 5=Queen.
     local choiceNames = {Queen = "Choice5", Knight = "Choice2", Rook = "Choice4", Bishop = "Choice3"}
     local choiceName = choiceNames[tostring(kind)] or choiceNames["Queen"]
     local deadline = tick() + 1.25
@@ -1283,8 +1265,6 @@ local function clickPromotionChoice(kind, fallbackCenter)
         end
         task.wait(0.03)
     end
-    -- Last-resort fallback for a transient UI rebuild. The live lookup above
-    -- remains the authoritative path because the column moves for each file.
     if fallbackCenter and tostring(kind) == "Queen" then
         local x, y = math.floor(fallbackCenter.X), math.floor(fallbackCenter.Y)
         mousemoveabs(x, y)
@@ -1318,9 +1298,6 @@ local function autoMoveBest(fromSquare, toSquare, promotionKind)
         end
         return boardCenters[squareName]
     end
-    -- Refresh the square objects before reading their screen coordinates;
-    -- board rotation and new-game layout changes can invalidate cached GUI
-    -- positions between analysis and input.
     local before = scan()
     local centerFrom, centerTo = liveCenter(fromSquare), liveCenter(toSquare)
     if not centerFrom or not centerTo or not cachedHintFolder or not cachedSpacing then return end
@@ -1338,8 +1315,6 @@ local function autoMoveBest(fromSquare, toSquare, promotionKind)
     for token, square in pairs(before) do
         if square == toSquare and pieceTypes[token]
             and pieceTypes[token]:sub(1, 5) ~= selectedSide then
-            -- Captures are the most obvious/urgent moves, so use the fast
-            -- portion of the user's configured delay range.
             delayMax = AUTO_MOVE_MIN_DELAY
                 + (AUTO_MOVE_MAX_DELAY - AUTO_MOVE_MIN_DELAY) * 0.35
             break
@@ -1349,16 +1324,12 @@ local function autoMoveBest(fromSquare, toSquare, promotionKind)
         if type(setrobloxinput) == "function" then pcall(setrobloxinput, true) end
         local x = math.floor(center.X + calibrationOffsetX)
         local y = math.floor(center.Y + calibrationOffsetY)
-        -- Nudge the pointer by a couple of pixels so Matcha/Roblox refreshes
-        -- the GUI hit-test, then return to the exact tile center.
         mousemoveabs(x + 2, y + 1)
         task.wait(0.01)
         mousemoveabs(x - 2, y - 1)
         task.wait(0.01)
         mousemoveabs(x, y)
         local usedDelay = autoMoveWait(delayMin, delayMax)
-        -- mouse1click is the reliable Matcha hit-test path.  The separate
-        -- press/release pair can use a stale GUI target after mousemoveabs.
         mouse1click()
         task.wait(0.05)
         return usedDelay
@@ -1389,10 +1360,6 @@ local function autoMoveBest(fromSquare, toSquare, promotionKind)
             end
         end
         if not legal then
-            -- The first move can arrive while the board input layer is still
-            -- attaching after a new game. Retry the source click only when no
-            -- legal hint appeared, so a successful selection is never toggled
-            -- off by an unnecessary second click.
             if tick() >= sourceRetryAt and sourceClicks < 3 then
                 click(centerFrom)
                 sourceClicks = sourceClicks + 1
@@ -1424,9 +1391,6 @@ local function autoMoveBest(fromSquare, toSquare, promotionKind)
             end
         end
         if ok and (after[movingToken] == toSquare or promotionArrived) then
-            -- The confirmed local move changes the turn immediately. Do not
-            -- wait for a later scan to infer this, or the same side can move
-            -- repeatedly from a stale FEN.
             whiteToMove = selectedSide ~= "White"
             initialAnalysisPending = false
             lastAnalysisFen = nil
@@ -1436,6 +1400,7 @@ local function autoMoveBest(fromSquare, toSquare, promotionKind)
     end
     return false
 end
+
 local function sameSnapshot(a, b)
     for token, square in pairs(a) do
         if b[token] ~= square then return false end
@@ -1546,7 +1511,6 @@ end
 
 local function recordPosition(snapshot)
     local fen = makeFen(snapshot, pieceTypes, sideForAnalysis(whiteToMove), halfmove, fullmove)
-    local premove = isPremovePosition(whiteToMove)
     local key = positionKey(fen)
     positionCounts[key] = (positionCounts[key] or 0) + 1
     return positionCounts[key], key
@@ -1566,21 +1530,193 @@ local function positionReady(snapshot)
     return true
 end
 
-local function showAlternativeArrow(result)
-    local alternative = result and result.alternative
-    if type(alternative) ~= "string" or alternative == result.bestmove or #alternative < 4 then
-        return
+-- ==========================================
+-- EVAL BAR & ALT MULTI-MOVE OVERLAY HELPERS
+-- ==========================================
+local function formatEvalText(cp, mate)
+    if mate then
+        return (mate > 0 and "+M" or "-M") .. tostring(math.abs(mate))
     end
-    local kind = promotionNames[alternative:sub(5, 5):lower()]
-    local label = kind and "PROMOTE TO " .. string.upper(kind) or nil
-    showArrow(alternative:sub(1, 2), alternative:sub(3, 4), Color3.fromRGB(70, 140, 255), label)
+    if cp ~= nil then
+        return string.format("%+.1f", cp / 100)
+    end
+    return ""
 end
 
--- A scan can briefly contain only the pieces that have finished animating.
--- Never let that transient snapshot advance the chess state: doing so creates
--- phantom captures, bad FENs, and false repetition counts.  A fresh starting
--- board is allowed through its own position classifier because its token
--- identities may have been recreated by the game UI.
+local function evalToRatio(cp, mate)
+    if mate then return mate > 0 and 1.0 or 0.0 end
+    local ratio = 1 / (1 + math.exp(-0.004 * (cp or 0)))
+    return math.clamp(ratio, 0.05, 0.95)
+end
+
+hideAltArrows = function()
+    for _, slot in ipairs(altArrowDrawings) do
+        if slot.Line then slot.Line.Visible = false end
+        if slot.Head then slot.Head.Visible = false end
+        if slot.Label then slot.Label.Visible = false end
+    end
+end
+
+hideEvalBar = function()
+    if evalBg then evalBg.Visible = false end
+    if evalWhiteFill then evalWhiteFill.Visible = false end
+    if evalText then evalText.Visible = false end
+end
+
+updateEvalBar = function()
+    if not Drawing or not ENABLE_EVAL_BAR or (currentEvalCp == nil and currentEvalMate == nil) then
+        hideEvalBar()
+        return
+    end
+    local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1920, 1080)
+    local barW, barH = 22, 320
+    local barX = 24
+    local barY = math.floor((viewport.Y - barH) * 0.5)
+    local ratio = evalToRatio(currentEvalCp, currentEvalMate)
+    local whiteH = math.floor(barH * ratio)
+
+    if not evalBg then evalBg = Drawing.new("Square") end
+    if not evalWhiteFill then evalWhiteFill = Drawing.new("Square") end
+    if not evalText then evalText = Drawing.new("Text") end
+
+    evalBg.Position = Vector2.new(barX, barY)
+    evalBg.Size = Vector2.new(barW, barH)
+    evalBg.Color = Color3.fromRGB(30, 30, 35)
+    evalBg.Filled = true
+    pcall(function() evalBg.ZIndex = 90 end)
+    evalBg.Visible = true
+
+    evalWhiteFill.Position = Vector2.new(barX, barY + (barH - whiteH))
+    evalWhiteFill.Size = Vector2.new(barW, whiteH)
+    evalWhiteFill.Color = Color3.fromRGB(240, 240, 240)
+    evalWhiteFill.Filled = true
+    pcall(function() evalWhiteFill.ZIndex = 91 end)
+    evalWhiteFill.Visible = true
+
+    evalText.Text = formatEvalText(currentEvalCp, currentEvalMate)
+    evalText.Position = Vector2.new(barX + barW * 0.5, barY - 20)
+    evalText.Size = 16
+    evalText.Center = true
+    evalText.Outline = true
+    evalText.Color = Color3.fromRGB(245, 245, 245)
+    pcall(function() evalText.ZIndex = 92 end)
+    evalText.Visible = true
+end
+
+local function drawAltArrowSlot(slotIndex, fromSquare, toSquare, color, labelText)
+    if not Drawing then return false end
+    local function liveCenter(name)
+        local square = boardSquareObjects[name]
+        if square then
+            local ok, position, size = pcall(function()
+                return square.AbsolutePosition, square.AbsoluteSize
+            end)
+            if ok and position and size and size.X >= 2 and size.Y >= 2 then
+                return Vector2.new(position.X + size.X / 2, position.Y + size.Y / 2)
+            end
+        end
+        return boardCenters[name]
+    end
+    local function adjusted(point)
+        if not point then return nil end
+        return Vector2.new(point.X + calibrationOffsetX, point.Y + calibrationOffsetY)
+    end
+    local fromPoint, toPoint = adjusted(liveCenter(fromSquare)), adjusted(liveCenter(toSquare))
+    if not fromPoint or not toPoint then return false end
+    local dx, dy = toPoint.X - fromPoint.X, toPoint.Y - fromPoint.Y
+    local length = math.sqrt(dx * dx + dy * dy)
+    if length < 1 then return false end
+    local ux, uy = dx / length, dy / length
+    local px, py = -uy, ux
+
+    local slot = altArrowDrawings[slotIndex]
+    if not slot then
+        slot = {
+            Line = Drawing.new("Line"),
+            Head = Drawing.new("Triangle"),
+            Label = Drawing.new("Text"),
+        }
+        altArrowDrawings[slotIndex] = slot
+    end
+
+    slot.Line.From = fromPoint
+    slot.Line.To = Vector2.new(toPoint.X - ux * 8, toPoint.Y - uy * 8)
+    slot.Line.Color = color
+    slot.Line.Thickness = 4
+    pcall(function() slot.Line.ZIndex = 880 end)
+    slot.Line.Visible = true
+
+    slot.Head.PointA = toPoint
+    slot.Head.PointB = Vector2.new(toPoint.X - ux * 18 + px * 9, toPoint.Y - uy * 18 + py * 9)
+    slot.Head.PointC = Vector2.new(toPoint.X - ux * 18 - px * 9, toPoint.Y - uy * 18 - py * 9)
+    slot.Head.Color = color
+    slot.Head.Filled = true
+    pcall(function() slot.Head.ZIndex = 881 end)
+    slot.Head.Visible = true
+
+    if labelText and labelText ~= "" then
+        slot.Label.Text = labelText
+        slot.Label.Position = Vector2.new((fromPoint.X + toPoint.X) * 0.5, (fromPoint.Y + toPoint.Y) * 0.5 - 10)
+        slot.Label.Size = 17
+        slot.Label.Center = true
+        slot.Label.Outline = true
+        slot.Label.Color = Color3.fromRGB(255, 245, 80)
+        pcall(function() slot.Label.ZIndex = 920 end)
+        slot.Label.Visible = true
+    else
+        slot.Label.Visible = false
+    end
+    return true
+end
+
+refreshAltArrows = function()
+    local altDown = false
+    pcall(function()
+        altDown = UserInputService:IsKeyDown(Enum.KeyCode.LeftAlt) or UserInputService:IsKeyDown(Enum.KeyCode.RightAlt)
+    end)
+    if not altDown or #currentAltMoves == 0 then
+        hideAltArrows()
+        return
+    end
+    local blue = Color3.fromRGB(70, 140, 255)
+    local drawn = 0
+    for i = 1, math.min(#currentAltMoves, MAX_ALT_ARROWS) do
+        local entry = currentAltMoves[i]
+        if entry and type(entry.uci) == "string" and #entry.uci >= 4 then
+            local scoreText = formatEvalText(entry.cp, entry.mate)
+            local kind = promotionNames[entry.uci:sub(5, 5):lower()]
+            local promoText = kind and ("PROMOTE TO " .. string.upper(kind)) or ""
+            local labelText = scoreText ~= "" and (promoText ~= "" and (scoreText .. " " .. promoText) or scoreText) or promoText
+            if drawAltArrowSlot(drawn + 1, entry.uci:sub(1, 2), entry.uci:sub(3, 4), blue, labelText) then
+                drawn = drawn + 1
+            end
+        end
+    end
+    for i = drawn + 1, #altArrowDrawings do
+        local slot = altArrowDrawings[i]
+        if slot.Line then slot.Line.Visible = false end
+        if slot.Head then slot.Head.Visible = false end
+        if slot.Label then slot.Label.Visible = false end
+    end
+end
+
+stepOverlayVisuals = function()
+    local altDown = false
+    pcall(function()
+        altDown = UserInputService:IsKeyDown(Enum.KeyCode.LeftAlt) or UserInputService:IsKeyDown(Enum.KeyCode.RightAlt)
+    end)
+    if altDown ~= altKeyWasDown then
+        altKeyWasDown = altDown
+        refreshAltArrows()
+    end
+end
+
+local function showAlternativeArrow(result)
+    -- Kept for compatibility; Alt-key multi-moves use refreshAltArrows()
+    if not result then return end
+    refreshAltArrows()
+end
+
 local function snapshotIsComplete(snapshot)
     if type(snapshot) ~= "table" then return false end
     local count, whiteKing, blackKing = 0, 0, 0
@@ -1596,21 +1732,103 @@ local function snapshotIsComplete(snapshot)
     end
     return count >= 2 and whiteKing == 1 and blackKing == 1
 end
+
+local function extractScoreFromTable(tbl, sideIsWhite)
+    if type(tbl) ~= "table" then return nil, nil end
+    local cp, mate = nil, nil
+    if type(tbl.score) == "table" then
+        cp = tonumber(tbl.score.cp)
+        mate = tonumber(tbl.score.mate)
+    elseif type(tbl.eval) == "table" then
+        cp = tonumber(tbl.eval.cp)
+        mate = tonumber(tbl.eval.mate)
+    end
+    if mate == nil then mate = tonumber(tbl.mate or tbl.eval_mate or tbl.score_mate) end
+    if cp == nil then
+        cp = tonumber(tbl.cp or tbl.centipawns)
+        if cp == nil then
+            local ev = tonumber(tbl.eval or tbl.score)
+            if ev ~= nil then
+                cp = (math.abs(ev) <= 30 and ev % 1 ~= 0) and math.floor(ev * 100 + 0.5) or ev
+            end
+        end
+    end
+    if not EVAL_IS_WHITE_PERSPECTIVE and not sideIsWhite then
+        if cp ~= nil then cp = -cp end
+        if mate ~= nil then mate = -mate end
+    end
+    return cp, mate
+end
+
+local function scoreValueForSide(cp, mate, sideIsWhite)
+    local sign = sideIsWhite and 1 or -1
+    if mate then
+        return (mate * sign > 0) and (100000 - math.abs(mate)) or (-100000 + math.abs(mate))
+    end
+    return (cp or 0) * sign
+end
+
 local function askStockfish(fen, avoidMoves, includeAlternative)
-    local request = {fen=fen, strength=STRENGTH, style=PLAY_STYLE, engine=ENGINE, analysis_time=0.1, max_stockfish=MAX_STOCKFISH}
+    local request = {
+        fen = fen,
+        strength = STRENGTH,
+        style = PLAY_STYLE,
+        engine = ENGINE,
+        analysis_time = 0.1,
+        max_stockfish = MAX_STOCKFISH,
+        multipv = MAX_ALT_ARROWS + 1,
+    }
     if includeAlternative == nil then includeAlternative = SECOND_MOVE_ENABLED end
     if includeAlternative then request.include_alternative = true end
     if TARGET_ELO then request.target_elo = TARGET_ELO end
     if avoidMoves and #avoidMoves > 0 then request.avoid_moves = avoidMoves end
     local body = HttpService:JSONEncode(request)
-    local headers = nil
-    headers = { ["X-RoChess-Session"] = ROCHESS_SESSION, ["X-RoChess-Device"] = DEVICE_ID }
+    local headers = { ["X-RoChess-Session"] = ROCHESS_SESSION, ["X-RoChess-Device"] = DEVICE_ID }
     if API_KEY ~= "" then headers["X-API-Key"] = API_KEY end
     local raw = httppost(API_URL, body, "application/json", headers)
     if raw == "" then return nil, "No response from the public Render API" end
+    if DEBUG_RAW_ONCE and not rawApiPrinted then
+        rawApiPrinted = true
+        print("[RoChess Raw API] " .. tostring(raw))
+    end
     local ok, result = pcall(function() return HttpService:JSONDecode(raw) end)
     if not ok or type(result) ~= "table" then return nil, "Invalid API response: " .. tostring(raw) end
     if not result.bestmove then return nil, result.detail or "API returned no best move" end
+
+    local sideIsWhite = (tostring(fen):match("^%S+ ([wb])") == "w")
+    local cp, mate = extractScoreFromTable(result, sideIsWhite)
+    local altLines = {}
+    local rawLines = result.lines or result.pvs or result.multipv or result.candidates
+    if type(rawLines) == "table" then
+        local bestScoreVal = nil
+        for _, entry in ipairs(rawLines) do
+            local moveUci = type(entry) == "table" and tostring(entry.uci or entry.move or entry.bestmove or "") or ""
+            if #moveUci >= 4 then
+                local lcp, lmate = extractScoreFromTable(entry, sideIsWhite)
+                local val = scoreValueForSide(lcp, lmate, sideIsWhite)
+                if not bestScoreVal then bestScoreVal = val end
+                if moveUci == result.bestmove and cp == nil and mate == nil then
+                    cp, mate = lcp, lmate
+                end
+                if moveUci ~= result.bestmove then
+                    if lcp ~= nil or lmate ~= nil then
+                        if (bestScoreVal - val) <= BLUNDER_THRESHOLD_CP then
+                            altLines[#altLines + 1] = { uci = moveUci, cp = lcp, mate = lmate }
+                        end
+                    else
+                        altLines[#altLines + 1] = { uci = moveUci, cp = nil, mate = nil }
+                    end
+                end
+            end
+        end
+    end
+    if #altLines == 0 and type(result.alternative) == "string" and #result.alternative >= 4 and result.alternative ~= result.bestmove then
+        altLines[1] = { uci = result.alternative, cp = nil, mate = nil }
+    end
+
+    result._cp = cp
+    result._mate = mate
+    result._altLines = altLines
     return result
 end
 
@@ -1619,10 +1837,108 @@ local function bestMove(fen, snapshot, avoidMoves, includeAlternative)
         local line = openingLines[OPENING_NAME]
         local forced = line and line[#moveHistory + 1]
         if forced then
-            return {bestmove=forced, backend="opening"}
+            return {bestmove=forced, backend="opening", _altLines={}}
         end
     end
     return askStockfish(fen, avoidMoves, includeAlternative)
+end
+
+local function simulateRecapturePremove(snapshot, actualWhiteToMove, currentHalfmove, currentFullmove)
+    if not ENABLE_RECAPTURE_PREMOVE then return nil end
+    if PLAY_AS ~= "White" and PLAY_AS ~= "Black" then return nil end
+    local oppFen = makeFen(snapshot, pieceTypes, actualWhiteToMove, currentHalfmove, currentFullmove)
+    local oppResult, oppErr = bestMove(oppFen, snapshot, nil, false)
+    if not oppResult or not oppResult.bestmove or #oppResult.bestmove < 4 then
+        return nil, oppResult, oppErr, oppFen
+    end
+    local oppUci = oppResult.bestmove
+    local oppFrom, oppTo = oppUci:sub(1, 2), oppUci:sub(3, 4)
+
+    local movingToken, capturedToken
+    for token, square in pairs(snapshot) do
+        if square == oppFrom then movingToken = token end
+        if square == oppTo then capturedToken = token end
+    end
+    if not movingToken or not pieceTypes[movingToken] then
+        return nil, oppResult, nil, oppFen
+    end
+
+    if not capturedToken and pieceTypes[movingToken]:sub(7) == "Pawn" and oppFrom:sub(1, 1) ~= oppTo:sub(1, 1) then
+        local epPawnSquare = oppTo:sub(1, 1) .. oppFrom:sub(2, 2)
+        for token, square in pairs(snapshot) do
+            if square == epPawnSquare then
+                capturedToken = token
+                break
+            end
+        end
+    end
+
+    if not capturedToken or not pieceTypes[capturedToken] or pieceTypes[capturedToken]:sub(1, 5) ~= PLAY_AS then
+        return nil, oppResult, nil, oppFen
+    end
+
+    local simSnap, simTypes = {}, {}
+    for token, square in pairs(snapshot) do
+        if token ~= capturedToken then
+            simSnap[token] = square
+            simTypes[token] = pieceTypes[token]
+        end
+    end
+    simSnap[movingToken] = oppTo
+
+    local oppColor = simTypes[movingToken]:sub(1, 5)
+    local promoChar = oppUci:sub(5, 5):lower()
+    if promotionNames[promoChar] then
+        simTypes[movingToken] = oppColor .. " " .. promotionNames[promoChar]
+    end
+
+    if simTypes[movingToken]:sub(7) == "King" then
+        local rookFrom, rookTo
+        if oppFrom == "e1" and oppTo == "g1" then rookFrom, rookTo = "h1", "f1"
+        elseif oppFrom == "e1" and oppTo == "c1" then rookFrom, rookTo = "a1", "d1"
+        elseif oppFrom == "e8" and oppTo == "g8" then rookFrom, rookTo = "h8", "f8"
+        elseif oppFrom == "e8" and oppTo == "c8" then rookFrom, rookTo = "a8", "d8" end
+        if rookFrom then
+            for token, square in pairs(simSnap) do
+                if square == rookFrom then
+                    simSnap[token] = rookTo
+                    break
+                end
+            end
+        end
+    end
+
+    local savedRights, savedEp = castlingRights, enPassantTarget
+    local okSim, simFen = pcall(function()
+        local moveInfo = {piece = pieceTypes[movingToken], from = oppFrom, to = oppTo}
+        local removedInfo = {{from = snapshot[capturedToken], piece = pieceTypes[capturedToken]}}
+        updateMoveState(moveInfo, removedInfo)
+        local nextHalf = (pieceTypes[movingToken]:find("Pawn") or capturedToken) and 0 or (currentHalfmove + 1)
+        local nextFull = currentFullmove + (actualWhiteToMove and 0 or 1)
+        return makeFen(simSnap, simTypes, PLAY_AS == "White", nextHalf, nextFull)
+    end)
+    castlingRights, enPassantTarget = savedRights, savedEp
+    if not okSim or not simFen then
+        return nil, oppResult, nil, oppFen
+    end
+
+    local simResult, simErr = bestMove(simFen, simSnap, nil, true)
+    if not simResult or not simResult.bestmove or #simResult.bestmove < 4 then
+        return nil, oppResult, simErr, oppFen
+    end
+
+    local simFrom = simResult.bestmove:sub(1, 2)
+    local validPiece = false
+    for token, square in pairs(simSnap) do
+        if square == simFrom and simTypes[token] and simTypes[token]:sub(1, 5) == PLAY_AS then
+            validPiece = true
+            break
+        end
+    end
+    if not validPiece then
+        return nil, oppResult, nil, oppFen
+    end
+    return simResult, oppResult, nil, simFen
 end
 
 local function checkAnnouncement()
@@ -1727,22 +2043,17 @@ local pendingPromotion = nil
 local analysisRetryAt = 0
 local lastAnalysisFen = nil
 local lastAnalysisAt = 0
--- A failed input must not be reissued against the identical position.  This
--- is cleared only when a new stable board snapshot is observed.
 local blockedMoveFen = nil
 local blockedMoveUci = nil
 local blockedMoveAttempts = 0
 local rejectedFen = nil
 local initialAnalysisEarliest = tick() + 0.12
--- Prevent a second analysis from running between our confirmed move and the
--- opponent's confirmed move.  The board often exposes the two transitions
--- separately, especially during captures and castling animations.
 local awaitingOpponentMove = false
 local stockfishOnline = true
 local previousWasStartingPosition = false
 
 do
-    local atStart, startTypes = isStartingPosition(previous)
+    local atStart = isStartingPosition(previous)
     previousWasStartingPosition = atStart
 end
 
@@ -1753,8 +2064,6 @@ local function resetForNewGame(snapshot, atStartingPosition, detectedTypes)
         inferMissingPiece(snapshot, pieceTypes)
     end
     previous = snapshot
-    -- A fresh game is White-to-move unless the selected/detected side is Black.
-    -- Preserve the actual side-to-move when resetting from a mid-game scan.
     whiteToMove = atStartingPosition and true or (PLAY_AS ~= "Black" and whiteToMove)
     halfmove, fullmove = 0, 1
     castlingRights, enPassantTarget = "KQkq", "-"
@@ -1773,6 +2082,9 @@ local function resetForNewGame(snapshot, atStartingPosition, detectedTypes)
     lastProcessedMoveAt = 0
     lastRepetitionWarningKey = nil
     lastRepetitionWarningCount = 0
+    currentEvalCp, currentEvalMate = nil, nil
+    currentAltMoves = {}
+    hideEvalBar()
     removeArrow()
 end
 
@@ -1815,7 +2127,7 @@ describeAnalysisError = function(errorMessage)
 end
 
 local function recommend(snapshot, previewOnly)
-    local ready, reason = positionReady(snapshot)
+    local ready = positionReady(snapshot)
     if not ready then
         analysisRetryAt = tick() + 0.35
         return false
@@ -1831,18 +2143,23 @@ local function recommend(snapshot, previewOnly)
         analysisRetryAt = tick() + 0.15
         return false
     end
-    local result, errorMessage = bestMove(fen, snapshot, nil, not premove)
-    -- Never repair an illegal FEN by flipping the side to move.  During a
-    -- capture, promotion, or castling animation the board can expose a
-    -- transient frame; flipping here can produce a legal-looking move for
-    -- the opponent's piece.  Keep the current turn and retry after the next
-    -- stable scan instead.
+
+    local result, errorMessage
+    local oppEvalResult = nil
+    if premove and not previewOnly and ENABLE_RECAPTURE_PREMOVE then
+        local simResult, oppResult = simulateRecapturePremove(snapshot, whiteToMove, halfmove, fullmove)
+        oppEvalResult = oppResult
+        if simResult then
+            result = simResult
+        end
+    end
+    if not result then
+        result, errorMessage = bestMove(fen, snapshot, nil, true)
+    end
+
     if not result or not result.bestmove then
         local rejectText = string.lower(tostring(errorMessage or ""))
         if string.find(rejectText, "illegal") or string.find(rejectText, "invalid fen") then
-            -- A capture/promotion/castling transition can expose one invalid
-            -- frame. Keep the engine online, but suppress this exact FEN until
-            -- the board produces a new stable position.
             analysisRetryAt = tick() + 0.12
             rejectedFen = fen
             return false
@@ -1888,11 +2205,16 @@ local function recommend(snapshot, previewOnly)
     local promotionLabel = promotionNames[promotion] and "PROMOTE TO " .. string.upper(promotionNames[promotion]) or nil
     showArrow(fromSquare, toSquare, primaryArrowColor(whiteToMove), promotionLabel)
     showPrimaryTileOutlines(fromSquare, toSquare)
-    if not premove and SECOND_MOVE_ENABLED and result.alternative and result.alternative ~= result.bestmove then
-        local altPromotion = promotionNames[result.alternative:sub(5, 5):lower()]
-        local altLabel = altPromotion and "PROMOTE TO " .. string.upper(altPromotion) or nil
-        showArrow(result.alternative:sub(1, 2), result.alternative:sub(3, 4), Color3.fromRGB(70, 140, 255), altLabel)
+
+    if oppEvalResult and (oppEvalResult._cp ~= nil or oppEvalResult._mate ~= nil) then
+        currentEvalCp, currentEvalMate = oppEvalResult._cp, oppEvalResult._mate
+    elseif result._cp ~= nil or result._mate ~= nil then
+        currentEvalCp, currentEvalMate = result._cp, result._mate
     end
+    currentAltMoves = result._altLines or {}
+    updateEvalBar()
+    refreshAltArrows()
+
     if not premove then
         task.wait(AUTO_MOVE_ARROW_HOLD)
         local moved = autoMoveBest(fromSquare, toSquare, promotionNames[promotion])
@@ -1907,9 +2229,6 @@ local function recommend(snapshot, previewOnly)
             analysisRetryAt = tick() + 0.12
             return false
         end
-        -- The click is confirmed, so the next analysis must wait for the
-        -- opponent's board transition.  Update the logical side immediately
-        -- so the initial-analysis path cannot race ahead of the scan loop.
         awaitingOpponentMove = true
         whiteToMove = PLAY_AS == "Black"
     end
@@ -1937,8 +2256,6 @@ local function settleSnapshot(firstSnapshot)
     return stableScans >= SETTLE_STABLE_SCANS, latest
 end
 
--- Keep arrow/input locals out of the large board-transition loop. Matcha's
--- Luau compiler has a 200-register limit for one function scope.
 local function presentAnalysis(result, confirmed, premove, fen)
     local fromSquare = result.bestmove:sub(1, 2)
     local toSquare = result.bestmove:sub(3, 4)
@@ -1957,7 +2274,16 @@ local function presentAnalysis(result, confirmed, premove, fen)
     if not boardCenters[fromSquare] or not boardCenters[toSquare] then pcall(scan) end
     showArrow(fromSquare, toSquare, primaryArrowColor(whiteToMove), promotionKind and "PROMOTE TO " .. string.upper(promotionKind) or nil)
     showPrimaryTileOutlines(fromSquare, toSquare)
-    if not premove and SECOND_MOVE_ENABLED then showAlternativeArrow(result) end
+
+    if (not premove) or (currentEvalCp == nil and currentEvalMate == nil) then
+        if result._cp ~= nil or result._mate ~= nil then
+            currentEvalCp, currentEvalMate = result._cp, result._mate
+        end
+    end
+    currentAltMoves = result._altLines or {}
+    updateEvalBar()
+    refreshAltArrows()
+
     if not premove then
         task.wait(AUTO_MOVE_ARROW_HOLD)
         if not autoMoveBest(fromSquare, toSquare, promotionKind) then
@@ -1981,16 +2307,40 @@ local function presentAnalysis(result, confirmed, premove, fen)
     return false
 end
 
+local function analyzeTurnPosition(confirmed, premove, avoidMoves)
+    local fen = makeFen(confirmed, pieceTypes, sideForAnalysis(whiteToMove), halfmove, fullmove)
+    if fen == lastAnalysisFen and tick() - lastAnalysisAt < 3 then
+        return nil, nil, fen
+    end
+    lastAnalysisFen = fen
+    lastAnalysisAt = tick()
+    if rejectedFen == fen or (blockedMoveFen == fen and blockedMoveAttempts >= 2) then
+        return nil, nil, fen
+    end
+    if premove and ENABLE_RECAPTURE_PREMOVE then
+        local simResult, oppResult = simulateRecapturePremove(confirmed, whiteToMove, halfmove, fullmove)
+        if oppResult and (oppResult._cp ~= nil or oppResult._mate ~= nil) then
+            currentEvalCp, currentEvalMate = oppResult._cp, oppResult._mate
+        end
+        if simResult then
+            return simResult, nil, fen
+        end
+    end
+    local result, errorMessage = bestMove(fen, confirmed, avoidMoves, true)
+    if result and (result._cp ~= nil or result._mate ~= nil) then
+        currentEvalCp, currentEvalMate = result._cp, result._mate
+    end
+    return result, errorMessage, fen
+end
+
 local function runDetectionLoop()
 while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
+    stepOverlayVisuals()
     local autoMoveKeyDown = false
     pcall(function() autoMoveKeyDown = iskeypressed(AUTO_MOVE_HOTKEY) end)
     if autoMoveKeyDown and not autoMoveKeyWasDown then
         AUTO_MOVE = not AUTO_MOVE
         if AUTO_MOVE then
-            -- Turning auto-move on must re-arm the analysis loop immediately;
-            -- otherwise the initial position can remain marked as already
-            -- processed and the first move is never submitted.
             initialAnalysisPending = true
             analysisRetryAt = 0
             lastAnalysisFen = nil
@@ -2021,6 +2371,9 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
             gameOverLatched = true
             AUTO_MOVE = false
             initialAnalysisPending = false
+            currentEvalCp, currentEvalMate = nil, nil
+            currentAltMoves = {}
+            hideEvalBar()
             removeArrow()
             showAutoMoveSplash(false)
         end
@@ -2042,9 +2395,6 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
         local selected = selectedPlayAs(UI.GetValue("chess_play_as"))
         if selected and lastPlayAsSelection == nil then
             lastPlayAsSelection = selected
-            -- White is the default UI value, so preserve automatic detection
-            -- for it. Black on the initial screen is an explicit useful
-            -- choice and must not be discarded before the first scan.
             if selected == "Black" then
                 colorManualOverride = true
                 AUTO_DETECT_COLOR = false
@@ -2075,12 +2425,7 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
             end
             if colorCandidateCount >= 2 then
                 if detected ~= PLAY_AS then
-                    -- Automatic detection must not trigger the manual
-                    -- new-game reset; it only changes the selected side.
                     PLAY_AS = detected
-                    -- A newly detected Black game still starts with White to
-                    -- move.  Prime the initial Black recommendation for the
-                    -- arrows, but never treat it as Black's turn for input.
                     if detected == "Black" and previousWasStartingPosition then
                         whiteToMove = true
                     end
@@ -2088,9 +2433,6 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                     boardCenters = {}
                     cachedSquares = nil
                     cachedSpacing = nil
-                    -- A side change normally accompanies a resign/new game.
-                    -- Do not reuse token-to-piece identities from the prior
-                    -- board; doing so can turn e1 into a stale Queen, etc.
                     pieceTypes = {}
                     previous = {}
                     previousWasStartingPosition = false
@@ -2100,10 +2442,6 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                     rejectedFen = nil
                     lastProcessedMoveUci, lastProcessedMoveAt = nil, 0
                     lastPlayedUci = nil
-                    -- A previous mid-game restore can leave the import gate
-                    -- active across a new game.  Once the side detector has
-                    -- identified the current board, the normal stable-scan
-                    -- path must be allowed to initialize it again.
                     awaitingImport = false
                     pendingFen = nil
                     positionCounts = {}
@@ -2114,7 +2452,6 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                     removeArrow()
                     print("[Chess Detect] Automatically detected player color: " .. PLAY_AS)
                 end
-                -- Lock only after two matching reads from the same board.
                 AUTO_DETECT_COLOR = false
                 if detected == "Black" then analysisRetryAt = 0 end
                 removeArrow()
@@ -2132,10 +2469,6 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
         continue
     end
     if newGameRequested and success then
-        -- Re-arm all gates before classifying the first board of the new game.
-        -- This is especially important after several completed games, where
-        -- the prior game may have left the analysis loop waiting for an
-        -- opponent transition or latched on game-over.
         awaitingImport = false
         pendingFen = nil
         awaitingOpponentMove = false
@@ -2143,6 +2476,9 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
         initialAnalysisPending = true
         analysisRetryAt = 0
         lastAnalysisFen = nil
+        currentEvalCp, currentEvalMate = nil, nil
+        currentAltMoves = {}
+        hideEvalBar()
         removeArrow()
     end
     if openingRefreshRequested and success then
@@ -2204,8 +2540,8 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
         initialAnalysisPending = true
         awaitingOpponentMove = false
         pendingFen = nil
-            moveHistory = {}
-            openingActive = false
+        moveHistory = {}
+        openingActive = false
         importStatus = "New game ready"
         removeArrow()
         newGameRequested = false
@@ -2240,8 +2576,6 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
         continue
     end
     if awaitingImport and success then
-        -- The first post-execution scan can be incomplete while pieces are
-        -- still being recreated. Retry the validated cache on later scans.
         if cachedFen then
             local okCache, cachedPieces, cachedWhiteToMove, cachedRights, cachedEp, cachedHalf, cachedFull = pcall(fenPieces, cachedFen)
             if okCache then
@@ -2298,8 +2632,6 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
     elseif awaitingImport then
         continue
     end
-    -- Do not analyze or process moves from a partially rendered board.  The
-    -- scan loop will retry after the animation/UI rebuild completes.
     if success and not snapshotIsComplete(current) then
         analysisRetryAt = tick() + SETTLE_DELAY
         continue
@@ -2310,22 +2642,17 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
             or (PLAY_AS == "Black" and not whiteToMove)
             or (PLAY_AS == "Black" and whiteToMove))
         if shouldAnalyze then
-            local previewOnly = PLAY_AS == "Black" and whiteToMove
+            local previewOnly = PLAY_AS == "Black" and whiteToMove and (not SHOW_OUT_OF_TURN)
             if tick() >= initialAnalysisEarliest and tick() >= analysisRetryAt and recommend(previous, previewOnly) then
                 initialAnalysisPending = false
             end
         else
-            -- Keep the initial analysis pending while waiting for the
-            -- opponent's first move. Black starts with White to move, so
-            -- cancelling here permanently skipped the first Black analysis.
             initialAnalysisPending = true
         end
     end
     if success and not sameSnapshot(previous, current) then
         local stable, confirmed = settleSnapshot(current)
         if stable then
-            -- Any stable board change permits a fresh candidate.  A failed
-            -- click is quarantined only for the unchanged position.
             blockedMoveFen, blockedMoveUci, blockedMoveAttempts = nil, nil, 0
             if rejectedFen then
                 rejectedFen = nil
@@ -2347,19 +2674,16 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                     pieceTypes[token] = nil
                 end
             end
-            -- Castling can be rendered in two frames: the king moves first,
-            -- then the rook. Do not process the intermediate king-only frame
-            -- as a complete turn, or the rook frame will toggle the turn back.
             local castleStillAnimating = false
             for _, candidate in ipairs(moved) do
                 local isWhiteCastle = candidate.piece == "White King" and candidate.from == "e1" and (candidate.to == "g1" or candidate.to == "c1")
                 local isBlackCastle = candidate.piece == "Black King" and candidate.from == "e8" and (candidate.to == "g8" or candidate.to == "c8")
                 if isWhiteCastle or isBlackCastle then
-                    local rookFrom, rookTo
-                    if candidate.to == "g1" then rookFrom, rookTo = "h1", "f1"
-                    elseif candidate.to == "c1" then rookFrom, rookTo = "a1", "d1"
-                    elseif candidate.to == "g8" then rookFrom, rookTo = "h8", "f8"
-                    else rookFrom, rookTo = "a8", "d8" end
+                    local rookTo
+                    if candidate.to == "g1" then rookTo = "f1"
+                    elseif candidate.to == "c1" then rookTo = "d1"
+                    elseif candidate.to == "g8" then rookTo = "f8"
+                    else rookTo = "d8" end
                     local rookArrived = false
                     for token, square in pairs(confirmed) do
                         if square == rookTo and pieceTypes[token] and pieceTypes[token]:sub(7) == "Rook" then
@@ -2374,11 +2698,6 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                 wait(SETTLE_DELAY)
                 continue
             end
-            -- A board update may not produce exactly one `moved` record:
-            -- captures remove a token, castling can move two tokens, and a
-            -- promotion can replace a pawn token.  While waiting after our
-            -- move, any stable change involving an opposing-color token is
-            -- enough to unlock analysis.
             if awaitingOpponentMove then
                 local opponentTransition = false
                 for _, candidate in ipairs(moved) do
@@ -2526,8 +2845,6 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                     end
                 end
                 if playedUci == lastProcessedMoveUci and tick() - lastProcessedMoveAt < 2 then
-                    -- The board can expose the same completed animation twice.
-                    -- Ignore the duplicate before changing turn/FEN state.
                     previous = confirmed
                     continue
                 end
@@ -2568,28 +2885,16 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                     or (PLAY_AS == "White" and whiteToMove)
                     or (PLAY_AS == "Black" and not whiteToMove)
                 if not yourTurn then
-                    -- Keep the last confirmed arrow visible while waiting for
-                    -- the opponent. A new confirmed position replaces it.
                     previous = confirmed
                     continue
                 end
                 if yourTurn then
                     local ready = positionReady(confirmed)
-                    local result, errorMessage
+                    local premove = isPremovePosition(whiteToMove)
+                    local avoidMoves = repetitionCount >= 2 and lastPlayedUci and {lastPlayedUci} or nil
+                    local result, errorMessage, fen
                     if ready then
-                        local fen = makeFen(confirmed, pieceTypes, sideForAnalysis(whiteToMove), halfmove, fullmove)
-                        local premove = isPremovePosition(whiteToMove)
-                        local avoidMoves = repetitionCount >= 2 and lastPlayedUci and {lastPlayedUci} or nil
-                        if fen == lastAnalysisFen and tick() - lastAnalysisAt < 3 then
-                            result = nil
-                        else
-                            lastAnalysisFen = fen
-                            lastAnalysisAt = tick()
-                            if rejectedFen ~= fen
-                                and (blockedMoveFen ~= fen or blockedMoveAttempts < 2) then
-                                result, errorMessage = bestMove(fen, confirmed, avoidMoves, not premove)
-                            end
-                        end
+                        result, errorMessage, fen = analyzeTurnPosition(confirmed, premove, avoidMoves)
                     end
                     if result then
                         local fresh, latest = pcall(scan)
@@ -2608,9 +2913,8 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                     end
                     if result then
                         local fromSquare = result.bestmove:sub(1, 2)
-                        local toSquare = result.bestmove:sub(3, 4)
                         if DEBUG_DETECTION then
-                            print("[DBG Move] best=" .. tostring(result.bestmove) .. " source=" .. tostring(fromSquare) .. " target=" .. tostring(toSquare))
+                            print("[DBG Move] best=" .. tostring(result.bestmove) .. " source=" .. tostring(fromSquare) .. " target=" .. tostring(result.bestmove:sub(3, 4)))
                         end
                         local sourceMatchesSide = false
                         for token, square in pairs(confirmed) do
